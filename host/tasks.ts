@@ -1,7 +1,7 @@
 import type { AppTask, AppTaskContext } from "../mirador/api.ts";
 import { snapshotOf } from "../shared/convert.ts";
 import type { GoogleSlides, Snapshot } from "../shared/document.ts";
-import { planPush, planUndoSend, type DriveAction } from "../shared/push.ts";
+import { planPush, planUndoSend, withWhatWasCreated, type DriveAction } from "../shared/push.ts";
 import { SIGN_IN } from "../shared/sign-in.ts";
 import {
   batchUpdate,
@@ -290,8 +290,9 @@ export const push: AppTask<GoogleSlides> = {
       }
     }
 
+    const lastSend = plan.lastSend && withWhatWasCreated(plan.lastSend, latest);
     ({ snapshot: latest } = await pictured(latest, document, { token, quotaProject }, context));
-    await apply({ op: "pushed", snapshot: latest, sent: plan.sent, problems: plan.problems, lastSend: plan.lastSend });
+    await apply({ op: "pushed", snapshot: latest, sent: plan.sent, problems: plan.problems, lastSend });
 
     const problemCount = Object.keys(plan.problems).length;
     if (plan.sent.length === 0 && problemCount > 0) {

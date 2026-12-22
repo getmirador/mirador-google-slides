@@ -2,6 +2,7 @@ import { ptToEmu } from "./convert.ts";
 import {
   hexToRgbColor,
   type AddSlideChange,
+  type Change,
   type CommentChange,
   type GoogleSlides,
   type LastSend,
@@ -12,6 +13,7 @@ import {
   type Snapshot,
   type TextFormatPatch,
 } from "./document.ts";
+import { objectPrint, targetPrint } from "./seen.ts";
 
 export interface PostCreateNotes {
   slideId: string;
@@ -80,7 +82,7 @@ function buildTextStyleUpdate(objectId: string, format: TextFormatPatch): unknow
   return reqs;
 }
 
-function buildCreateSlideRequests(change: AddSlideChange, layouts: LayoutMeta[]): { requests: unknown[]; createdElementIds: string[] } {
+function buildCreateSlideRequests(change: AddSlideChange, layouts: LayoutMeta[], insertionIndex: number): { requests: unknown[]; createdElementIds: string[] } {
   const requests: unknown[] = [];
   const createdElementIds: string[] = [];
   const matchedLayout = layouts.find((l) => l.name.toUpperCase() === change.layout);
@@ -118,7 +120,7 @@ function buildCreateSlideRequests(change: AddSlideChange, layouts: LayoutMeta[])
 
   const createSlide: Record<string, unknown> = {
     objectId: change.newSlideId,
-    insertionIndex: change.atIndex,
+    insertionIndex,
     slideLayoutReference: matchedLayout ? { layoutId: matchedLayout.objectId } : { predefinedLayout: change.layout },
   };
   if (mappings.length > 0) createSlide.placeholderIdMappings = mappings;
@@ -136,9 +138,65 @@ function buildCreateSlideRequests(change: AddSlideChange, layouts: LayoutMeta[])
   return { requests, createdElementIds };
 }
 
+/** The deck's order in the view, where every pending change shows, told one at a time; a position counts only the slides that stay. */
+function orderInTheView(slideIds: string[]) {
+  const order = [...slideIds];
+  const leaving = new Set<string>();
+
+  const put = (id: string, position: number) => {
+    const staying = order.filter((each) => !leaving.has(each));
+    order.splice(position < staying.length ? placeOf(staying[position]!) : order.length, 0, id);
+  };
+  const placeOf = (id: string) => order.indexOf(id);
+
+  return {
+    show(change: Change) {
+      if (change.kind === "deleteSlide") leaving.add(change.slideId);
+      if (change.kind === "addSlide" || change.kind === "duplicateSlide") put(change.newSlideId, change.atIndex);
+      if (change.kind === "moveSlide" && order.includes(change.slideId)) {
+        order.splice(placeOf(change.slideId), 1);
+        put(change.slideId, change.toIndex);
+      }
+    },
+    /** The slides before this one, the nearest first. */
+    slidesBefore: (id: string) => order.slice(0, placeOf(id)).reverse(),
+  };
+}
+
+/**
+ * The deck's order as a batch changes it, in which slides to delete stay until the batch's end. A slide goes behind the
+ * nearest of those that stand before it in the view, as some may be missing here: a slide not sent yet, or one somebody
+ * deleted.
+ */
+function orderInTheBatch(slideIds: string[]) {
+  const order = [...slideIds];
+
+  /** Adds a slide, and says at which index of the whole deck. */
+  const add = (id: string, slidesBefore: string[]): number => {
+    const nearest = slidesBefore.find((each) => order.includes(each));
+    const index = nearest === undefined ? 0 : order.indexOf(nearest) + 1;
+    order.splice(index, 0, id);
+    return index;
+  };
+
+  return {
+    add,
+    addBehind: (id: string, source: string) => order.splice(order.indexOf(source) + 1, 0, id),
+    /** Moves a slide, and says where to insert it as Google counts, in the order from before the move; null when it stands there already. */
+    move(id: string, slidesBefore: string[]): number | null {
+      const from = order.indexOf(id);
+      order.splice(from, 1);
+      const to = add(id, slidesBefore);
+      if (to === from) return null;
+      return to > from ? to + 1 : to;
+    },
+  };
+}
+
+const moveSlideTo = (slideId: string, insertionIndex: number) => ({ updateSlidesPosition: { slideObjectIds: [slideId], insertionIndex } });
+
 /** Plans conflict-checked Google Slides batchUpdate requests and Drive comment actions for all approved changes. */
 export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
-  const approved = doc.changes.filter((c) => c.approved);
   const requests: unknown[] = [];
   const deleteRequests: unknown[] = [];
   const postCreateNotes: PostCreateNotes[] = [];
@@ -180,10 +238,16 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
     return idx !== undefined ? `Slide ${idx + 1}` : slideId;
   };
 
-  for (const c of approved) {
+  const inTheView = orderInTheView((doc.snapshot ?? fresh).slides.map(({ objectId }) => objectId));
+  const order = orderInTheBatch(fresh.slides.map(({ objectId }) => objectId));
+  const changedSinceApproved = (c: Change) => c.seen !== undefined && targetPrint(c, fresh) !== c.seen;
+
+  for (const c of doc.changes) {
+    inTheView.show(c);
+    if (!c.approved) continue;
     switch (c.kind) {
       case "addSlide": {
-        const { requests: slideReqs } = buildCreateSlideRequests(c, fresh.layouts);
+        const { requests: slideReqs } = buildCreateSlideRequests(c, fresh.layouts, order.add(c.newSlideId, inTheView.slidesBefore(c.newSlideId)));
         requests.push(...slideReqs);
         slideIds.add(c.newSlideId);
         liveBackground.set(c.newSlideId, "#ffffff");
@@ -207,15 +271,9 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
             objectIds: { [c.sourceSlideId]: c.newSlideId },
           },
         });
-        const srcIdx = slideIndexMap.get(c.sourceSlideId);
-        if (srcIdx !== undefined && c.atIndex !== srcIdx + 1) {
-          requests.push({
-            updateSlidesPosition: {
-              slideObjectIds: [c.newSlideId],
-              insertionIndex: c.atIndex,
-            },
-          });
-        }
+        order.addBehind(c.newSlideId, c.sourceSlideId);
+        const insertionIndex = order.move(c.newSlideId, inTheView.slidesBefore(c.newSlideId));
+        if (insertionIndex !== null) requests.push(moveSlideTo(c.newSlideId, insertionIndex));
         slideIds.add(c.newSlideId);
         undoEntries.push({ kind: "createdObject", objectId: c.newSlideId, label: "duplicated slide" });
         sent.push(c.id);
@@ -227,12 +285,12 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
           problems[c.id] = `${slideLabel(c.slideId)} was deleted in Google Slides.`;
           break;
         }
-        requests.push({
-          updateSlidesPosition: {
-            slideObjectIds: [c.slideId],
-            insertionIndex: c.toIndex,
-          },
-        });
+        if (changedSinceApproved(c)) {
+          problems[c.id] = "The order of the slides changed in Google Slides since you approved this move. Look at it again, then approve it again.";
+          break;
+        }
+        const insertionIndex = order.move(c.slideId, inTheView.slidesBefore(c.slideId));
+        if (insertionIndex !== null) requests.push(moveSlideTo(c.slideId, insertionIndex));
         sent.push(c.id);
         break;
       }
@@ -424,6 +482,10 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
           problems[c.id] = `${c.elementLabel} on ${slideLabel(c.slideId)} no longer exists in Google Slides.`;
           break;
         }
+        if (changedSinceApproved(c)) {
+          problems[c.id] = `The formatting of ${c.elementLabel} on ${slideLabel(c.slideId)} changed in Google Slides since you approved this. Look at it again, then approve it again.`;
+          break;
+        }
         requests.push(...buildTextStyleUpdate(c.elementId, c.format));
         sent.push(c.id);
         break;
@@ -432,6 +494,10 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
       case "setBackground": {
         if (!slideIds.has(c.slideId)) {
           problems[c.id] = `${slideLabel(c.slideId)} no longer exists in Google Slides.`;
+          break;
+        }
+        if (changedSinceApproved(c)) {
+          problems[c.id] = `The background of ${slideLabel(c.slideId)} changed in Google Slides since you approved this. Look at it again, then approve it again.`;
           break;
         }
         const prevBg = liveBackground.get(c.slideId) ?? null;
@@ -458,6 +524,10 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
           problems[c.id] = `${c.elementLabel} on ${slideLabel(c.slideId)} was already deleted in Google Slides.`;
           break;
         }
+        if (changedSinceApproved(c)) {
+          problems[c.id] = `${c.elementLabel} on ${slideLabel(c.slideId)} changed in Google Slides since you approved deleting it. Look at it again, then approve it again.`;
+          break;
+        }
         deleteRequests.push({ deleteObject: { objectId: c.elementId } });
         elementIds.delete(key);
         sent.push(c.id);
@@ -467,6 +537,10 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
       case "deleteSlide": {
         if (!slideIds.has(c.slideId)) {
           problems[c.id] = `Slide ${c.beforeIndex + 1} was already deleted in Google Slides.`;
+          break;
+        }
+        if (changedSinceApproved(c)) {
+          problems[c.id] = `${slideLabel(c.slideId)} changed in Google Slides since you approved deleting it. Look at it again, then approve it again.`;
           break;
         }
         deleteRequests.push({ deleteObject: { objectId: c.slideId } });
@@ -506,6 +580,12 @@ export function planPush(doc: GoogleSlides, fresh: Snapshot): PushPlan {
 
   return { requests: allRequests, postCreateNotes, driveActions, sent, problems, lastSend };
 }
+
+/** Keeps what the send's new slides and text boxes look like in the deck read after it, so Undo can tell whether anybody worked on them since. */
+export const withWhatWasCreated = (lastSend: LastSend, sentDeck: Snapshot): LastSend => ({
+  ...lastSend,
+  entries: lastSend.entries.map((entry) => (entry.kind === "createdObject" ? { ...entry, asSent: objectPrint(sentDeck, entry.objectId) } : entry)),
+});
 
 export interface UndoPlan {
   requests: unknown[];
@@ -635,10 +715,13 @@ export function planUndoSend(lastSend: LastSend, fresh: Snapshot): UndoPlan {
       }
 
       case "createdObject": {
-        const existsAsSlide = slideById.has(entry.objectId);
-        const existsAsElement = fresh.slides.some((s) => s.elements.some((el) => el.objectId === entry.objectId));
-        if (!existsAsSlide && !existsAsElement) {
+        const now = objectPrint(fresh, entry.objectId);
+        if (now === undefined) {
           skipped.push(`${entry.label} was already deleted`);
+          break;
+        }
+        if (now !== entry.asSent) {
+          skipped.push(entry.asSent ? `${entry.label} changed since the send` : `${entry.label} couldn't be read after the send, so it may have changed since`);
           break;
         }
         requests.push({ deleteObject: { objectId: entry.objectId } });

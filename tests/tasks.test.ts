@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { clearTaskCaches, pull, push, signInTask, undoSend } from "../host/tasks.ts";
 import type { AppAuthor, AppTaskContext } from "../mirador/api.ts";
 import { describeDocument } from "../shared/describe.ts";
-import { newDocument, type GoogleSlides } from "../shared/document.ts";
+import type { GooglePageProperties } from "../shared/convert.ts";
+import { newDocument, type GoogleSlides, type SlideSnapshot } from "../shared/document.ts";
 import { applyOperation } from "../shared/operations.ts";
 import { fakeGcloud, fakeSlides, makePresentationFixture, SLIDE_PICTURE, type FakeSlides } from "./fake-slides.ts";
 
@@ -167,15 +168,7 @@ describe("Google Slides tasks", () => {
     await push.run(makeCtx(state, YOU));
     expect(state.doc.lastSend).toBeTruthy();
 
-    // Reflect sent edits on fake server.
-    server.presentation.slides![0]!.pageElements![0]!.shape!.text = {
-      textElements: [{ textRun: { content: "Changed Title\n" } }],
-    };
     const addedId = state.doc.lastSend!.entries.find((e) => e.kind === "createdObject")!.objectId;
-    server.presentation.slides![0]!.pageElements!.push({
-      objectId: addedId,
-      shape: { shapeType: "TEXT_BOX", text: { textElements: [{ textRun: { content: "Footnote\n" } }] } },
-    });
 
     const undoSummary = await undoSend.run(makeCtx(state, YOU));
     expect(undoSummary).toContain("Undid the last send (2 changes restored)");
@@ -183,6 +176,183 @@ describe("Google Slides tasks", () => {
     const undoJson = JSON.stringify(server.batches[1]!.requests);
     expect(undoJson).toContain("Q4 Product Launch");
     expect(undoJson).toContain(`"deleteObject":{"objectId":"${addedId}"}`);
+  });
+
+  async function loadedDeck() {
+    const { server } = setup(["ana@example.com"]);
+    const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
+    await pull.run(makeCtx(state, AGENT));
+    const apply = (op: Record<string, unknown>, author = AGENT) => (state.doc = applyOperation(state.doc, op, author).document);
+    const slide = (id: string) => server.presentation.slides!.find(({ objectId }) => objectId === id)!;
+    const element = (id: string) => server.presentation.slides!.flatMap(({ pageElements }) => pageElements ?? []).find(({ objectId }) => objectId === id)!;
+    const slideIds = () => server.presentation.slides!.map(({ objectId }) => objectId);
+    return { server, state, apply, slide, element, slideIds, send: () => push.run(makeCtx(state, YOU)), undo: () => undoSend.run(makeCtx(state, YOU)) };
+  }
+
+  const textOf = (text: string) => ({ textElements: [{ textRun: { content: `${text}\n` } }] });
+
+  type Deck = Awaited<ReturnType<typeof loadedDeck>>;
+  const collaborations: Array<{ name: string; op: Record<string, unknown>; meanwhile: (deck: Deck) => void; problem: string }> = [
+    {
+      name: "a slide to delete whose text somebody edited",
+      op: { op: "deleteSlide", slide: 2 },
+      meanwhile: ({ element }) => (element("s2_body").shape!.text = textOf("Activation up 31%")),
+      problem: "Slide 2 changed in Google Slides since you approved deleting it",
+    },
+    {
+      name: "a slide to delete whose speaker notes somebody wrote",
+      op: { op: "deleteSlide", slide: 2 },
+      meanwhile: ({ slide }) => (slide("slide_2").slideProperties!.notesPage!.pageElements![0]!.shape!.text = textOf("Mention the outage")),
+      problem: "Slide 2 changed in Google Slides since you approved deleting it",
+    },
+    {
+      name: "a text box to delete that somebody edited",
+      op: { op: "deleteElement", slide: 1, element: "s1_subtitle" },
+      meanwhile: ({ element }) => (element("s1_subtitle").shape!.text = textOf("Shipping together")),
+      problem: "subtitle on Slide 1 changed in Google Slides since you approved deleting it",
+    },
+    {
+      name: "a move in a deck somebody reordered",
+      op: { op: "moveSlide", slide: 2, to: 1 },
+      meanwhile: ({ server }) => server.presentation.slides!.unshift({ objectId: "slide_0", pageElements: [] }),
+      problem: "The order of the slides changed in Google Slides since you approved this move",
+    },
+    {
+      name: "formatting that somebody set too",
+      op: { op: "formatText", slide: 2, element: "body", fontSize: 20 },
+      meanwhile: ({ element }) => element("s2_body").shape!.text!.textElements!.forEach(({ textRun }) => textRun && (textRun.style = { fontSize: { magnitude: 12, unit: "PT" } })),
+      problem: "The formatting of body on Slide 2 changed in Google Slides since you approved this",
+    },
+    {
+      name: "formatting that somebody set on a word further on",
+      op: { op: "formatText", slide: 2, element: "body", bold: true },
+      meanwhile: ({ element }) => void element("s2_body").shape!.text!.textElements!.push({ textRun: { content: "At last\n", style: { bold: true } } }),
+      problem: "The formatting of body on Slide 2 changed in Google Slides since you approved this",
+    },
+    {
+      name: "an alignment that somebody set on a paragraph further on",
+      op: { op: "formatText", slide: 1, element: "title", align: "START" },
+      meanwhile: ({ element }) => void element("s1_title").shape!.text!.textElements!.push({ paragraphMarker: { style: { alignment: "END" } } }, { textRun: { content: "2026\n" } }),
+      problem: "The formatting of centered title on Slide 1 changed in Google Slides since you approved this",
+    },
+    {
+      name: "a background that somebody put a picture on",
+      op: { op: "setBackground", slide: 2, color: "#ffeecc" },
+      meanwhile: ({ slide }) => (slide("slide_2").pageProperties = { pageBackgroundFill: { stretchedPictureFill: { contentUrl: "https://lh7.googleusercontent.com/beach" } } } as GooglePageProperties),
+      problem: "The background of Slide 2 changed in Google Slides since you approved this",
+    },
+    {
+      name: "a text box to delete whose second word somebody recoloured",
+      op: { op: "deleteElement", slide: 1, element: "s1_subtitle" },
+      meanwhile: ({ element }) => void element("s1_subtitle").shape!.text!.textElements!.push({ textRun: { content: " ", style: { strikethrough: true } } }),
+      problem: "subtitle on Slide 1 changed in Google Slides since you approved deleting it",
+    },
+    {
+      name: "a background that somebody set too",
+      op: { op: "setBackground", slide: 2, color: "#ffeecc" },
+      meanwhile: ({ slide }) => (slide("slide_2").pageProperties = { pageBackgroundFill: { solidFill: { color: { rgbColor: { red: 0, green: 0, blue: 1 } } } } }),
+      problem: "The background of Slide 2 changed in Google Slides since you approved this",
+    },
+  ];
+
+  test.each(collaborations)("push keeps back $name, until the user approves it again", async ({ op, meanwhile, problem }) => {
+    const deck = await loadedDeck();
+    deck.apply(op);
+    deck.apply({ op: "approveAll" }, YOU);
+    meanwhile(deck);
+
+    expect(await deck.send()).toContain("Nothing sent: 1 change conflicted");
+    expect(deck.server.batches).toHaveLength(0);
+    expect(deck.state.doc.changes[0]).toMatchObject({ approved: false, problem: expect.stringContaining(problem) });
+
+    deck.apply({ op: "approve", id: "c1" }, YOU);
+    expect(await deck.send()).toContain("Sent 1 change");
+    expect(deck.server.batches).toHaveLength(1);
+  });
+
+  test("push sends what others left alone, whatever they changed beside it", async () => {
+    const { apply, element, slide, send, slideIds } = await loadedDeck();
+    apply({ op: "formatText", slide: 2, element: "body", fontSize: 20 });
+    apply({ op: "setBackground", slide: 2, color: "#ffeecc" });
+    apply({ op: "deleteElement", slide: 2, element: "s2_title" });
+    apply({ op: "deleteSlide", slide: 1 });
+    apply({ op: "approveAll" }, YOU);
+    element("s2_body").shape!.text!.textElements!.find(({ textRun }) => textRun)!.textRun!.content = "Activation up 31%\n";
+    slide("slide_2").slideProperties!.notesPage!.pageElements![0]!.shape!.text = textOf("Mention the outage");
+
+    expect(await send()).toContain("Sent 4 changes");
+    expect(slideIds()).toEqual(["slide_2"]);
+  });
+
+  test("reading the deck again after an approval doesn't approve what changed since, and neither does approving all the rest", async () => {
+    const { apply, element, send, slideIds, state } = await loadedDeck();
+    apply({ op: "deleteSlide", slide: 2 });
+    apply({ op: "approve", id: "c1" }, YOU);
+    element("s2_body").shape!.text = textOf("Activation up 31%");
+    await pull.run(makeCtx(state, AGENT));
+    apply({ op: "setNotes", slide: 1, notes: "Welcome" });
+    apply({ op: "approveAll" }, YOU);
+
+    expect(await send()).toContain("Sent 1 change; 1 conflicted");
+    expect(slideIds()).toContain("slide_2");
+  });
+
+  test("push sends what was approved on a deck an older version read, which kept too little to tell a change by", async () => {
+    const { apply, send, slideIds, state } = await loadedDeck();
+    for (const slide of state.doc.snapshot!.slides as Partial<SlideSnapshot>[]) {
+      delete slide.contentHash;
+      delete slide.backgroundHash;
+      slide.elements!.forEach((element) => delete element.contentHash);
+    }
+    apply({ op: "setBackground", slide: 2, color: "#ffeecc" });
+    apply({ op: "formatText", slide: 2, element: "body", fontSize: 20 });
+    apply({ op: "deleteElement", slide: 2, element: "s2_title" });
+    apply({ op: "deleteSlide", slide: 1 });
+    apply({ op: "approveAll" }, YOU);
+
+    expect(await send()).toContain("Sent 4 changes");
+    expect(slideIds()).toEqual(["slide_2"]);
+  });
+
+  test("undo-send leaves the new slide and text box somebody worked on since, and deletes the others", async () => {
+    const { apply, element, send, undo, server, state, slideIds } = await loadedDeck();
+    apply({ op: "addSlide", at: 3, layout: "TITLE_AND_BODY", title: "Roadmap", body: "Ship v2", notes: "Q&A" }, YOU);
+    apply({ op: "addSlide", at: 4, layout: "TITLE_AND_BODY", title: "Budget", body: "Flat", notes: "Skip if late" }, YOU);
+    apply({ op: "addTextBox", slide: 1, text: "Footnote" }, YOU);
+    await send();
+    const [roadmap, budget] = slideIds().slice(2);
+    const [footnote] = server.presentation.slides![0]!.pageElements!.map(({ objectId }) => objectId).filter((id) => id.startsWith("mirador_box"));
+    element(`${roadmap}_body`).shape!.text = textOf("Ship v2 in March");
+    element(footnote!).transform = { ...element(footnote!).transform, translateX: 0 };
+
+    const said = await undo();
+    expect(said).toContain("(1 change restored)");
+    expect(said).toContain("added text box changed since the send");
+    expect(said).toContain("slide “Roadmap” changed since the send");
+    expect(slideIds()).toEqual(["slide_1", "slide_2", roadmap!]);
+    expect(slideIds()).not.toContain(budget!);
+    expect(element(footnote!)).toBeDefined();
+    expect(state.doc.lastSend).toBeNull();
+  });
+
+  test("undo-send leaves a new slide it couldn't read after the send", async () => {
+    const { server, apply, send, undo, slideIds } = await loadedDeck();
+    apply({ op: "addSlide", at: 3, layout: "BLANK" }, YOU);
+    server.failReads = "after a send";
+    await send();
+    server.failReads = false;
+
+    await expect(undo()).rejects.toThrow("couldn't be read after the send, so it may have changed since");
+    expect(slideIds()).toHaveLength(3);
+  });
+
+  test("push puts a new slide at the end when the deck got shorter than its place", async () => {
+    const { server, apply, send, slideIds } = await loadedDeck();
+    apply({ op: "addSlide", at: 3, layout: "BLANK" }, YOU);
+    server.presentation.slides!.pop();
+
+    expect(await send()).toContain("Sent 1 change");
+    expect(slideIds()).toEqual(["slide_1", expect.stringMatching(/^mirador_slide/)]);
   });
 
   test("pull keeps Google's picture of each slide next to the document, and fetches a slide again only when it changed", async () => {

@@ -50,6 +50,9 @@ export interface ShapeElement {
   text: string;
   textStyle?: TextStyle;
   align?: ParagraphAlign;
+  /** The looks its text takes from first to last, when it takes more than the one above. */
+  textStyles?: TextStyle[];
+  aligns?: ParagraphAlign[];
   verticalAlign?: VerticalAlign;
   /** Google's autofit shrink factor, below 1 when text was shrunk to fit. */
   fontScale?: number;
@@ -99,7 +102,10 @@ export interface LineElement {
   stroke?: string | null;
 }
 
-export type SlideElement = ShapeElement | TableElement | ImageElement | LineElement;
+export type SlideElement = (ShapeElement | TableElement | ImageElement | LineElement) & {
+  /** Changes whenever anything of the element does, also what isn't kept here; missing from a read by a version before it. */
+  contentHash?: string;
+};
 
 export interface SlideSnapshot {
   objectId: string;
@@ -111,6 +117,8 @@ export interface SlideSnapshot {
   layoutName?: string;
   skipped?: boolean;
   background?: string | null;
+  /** Changes whenever the slide's own background does, a picture's or none included, which `background` doesn't tell. */
+  backgroundHash?: string;
   elements: SlideElement[];
   speakerNotesObjectId?: string;
   speakerNotes: string;
@@ -187,6 +195,10 @@ interface ChangeBase {
   author: ChangeAuthor;
   approved: boolean;
   problem?: string;
+  /** The fields of a slide or text box to add that the user wrote, whoever adds it; the agent leaves them as they are. */
+  writtenByUser?: string[];
+  /** What it deletes, moves or restyles, as the user saw it when they approved; Send leaves the change pending once Google Slides has something else there. */
+  seen?: string;
 }
 
 export interface SetTextChange extends ChangeBase {
@@ -356,6 +368,8 @@ export interface SentCreatedObjectUndo {
   kind: "createdObject";
   objectId: string;
   label: string;
+  /** What it looked like in the deck read right after the send; none when that read failed. */
+  asSent?: string;
 }
 
 export type SentUndoEntry =

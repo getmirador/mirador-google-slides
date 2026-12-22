@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EMU_PER_PT, type GoogleDriveComment, type GooglePresentationResponse } from "../shared/convert.ts";
+import { EMU_PER_PT, type GoogleDriveComment, type GooglePage, type GooglePageElement, type GooglePageProperties, type GooglePresentationResponse } from "../shared/convert.ts";
 
 const emu = (pt: number) => Math.round(pt * EMU_PER_PT);
 
@@ -233,6 +233,79 @@ export function makePresentationFixture(): GooglePresentationResponse {
   };
 }
 
+interface SentRequest {
+  createSlide?: { objectId: string; insertionIndex: number; placeholderIdMappings?: Array<{ objectId: string }> };
+  duplicateObject?: { objectId: string; objectIds: Record<string, string> };
+  updateSlidesPosition?: { slideObjectIds: string[]; insertionIndex: number };
+  createShape?: { objectId: string; shapeType: string; elementProperties: { pageObjectId: string } & Pick<GooglePageElement, "size" | "transform"> };
+  insertText?: { objectId: string; cellLocation?: { rowIndex: number; columnIndex: number }; text: string };
+  deleteText?: { objectId: string; cellLocation?: { rowIndex: number; columnIndex: number } };
+  updatePageProperties?: { objectId: string; pageProperties: GooglePageProperties };
+  deleteObject?: { objectId: string };
+}
+
+const textBox = (objectId: string): GooglePageElement => ({ objectId, shape: { shapeType: "TEXT_BOX", text: { textElements: [{ textRun: { content: "\n" } }] } } });
+
+/** Does to the deck what Google does with a batch, for the requests the plugin sends other than text formatting. */
+export function applyBatch(presentation: GooglePresentationResponse, requests: unknown[]) {
+  const slides = (presentation.slides ??= []);
+  const onSlides = () => slides.flatMap(({ pageElements = [], slideProperties }) => [...pageElements, ...(slideProperties?.notesPage?.pageElements ?? [])]);
+
+  const write = ({ objectId, cellLocation }: NonNullable<SentRequest["deleteText"]>, text: string) => {
+    const element = onSlides().find((candidate) => candidate.objectId === objectId);
+    const holder = cellLocation ? element?.table?.tableRows?.[cellLocation.rowIndex]?.tableCells?.[cellLocation.columnIndex] : element?.shape;
+    if (!holder) return;
+    const style = holder.text?.textElements?.find(({ textRun }) => textRun)?.textRun?.style;
+    holder.text = { textElements: [{ textRun: { content: `${text}\n`, ...(style && { style }) } }] };
+  };
+
+  for (const request of requests as SentRequest[]) {
+    if (request.createSlide) {
+      const { objectId, insertionIndex, placeholderIdMappings = [] } = request.createSlide;
+      if (insertionIndex < 0 || insertionIndex > slides.length) throw new Error(`Invalid requests: the insertion index ${insertionIndex} is not in the deck of ${slides.length} slides.`);
+      slides.splice(insertionIndex, 0, {
+        objectId,
+        slideProperties: {
+          notesPage: { objectId: `notes_page_${objectId}`, notesProperties: { speakerNotesObjectId: `notes_shape_${objectId}` }, pageElements: [textBox(`notes_shape_${objectId}`)] },
+        },
+        pageElements: placeholderIdMappings.map((mapping) => textBox(mapping.objectId)),
+      });
+    }
+    if (request.duplicateObject) {
+      const { objectId, objectIds } = request.duplicateObject;
+      const source = slides.findIndex((slide) => slide.objectId === objectId);
+      slides.splice(source + 1, 0, { ...structuredClone(slides[source]!), objectId: objectIds[objectId]! });
+    }
+    if (request.updateSlidesPosition) {
+      const { slideObjectIds, insertionIndex } = request.updateSlidesPosition;
+      if (insertionIndex < 0 || insertionIndex > slides.length) throw new Error(`Invalid requests: the insertion index ${insertionIndex} is not in the deck of ${slides.length} slides.`);
+      const moves = ({ objectId }: { objectId: string }) => slideObjectIds.includes(objectId);
+      const before = slides.slice(0, insertionIndex).filter((slide) => !moves(slide));
+      const after = slides.slice(insertionIndex).filter((slide) => !moves(slide));
+      slides.splice(0, slides.length, ...before, ...slides.filter(moves), ...after);
+    }
+    if (request.createShape) {
+      const { objectId, elementProperties } = request.createShape;
+      const { pageObjectId, size, transform } = elementProperties;
+      const slide = slides.find((candidate) => candidate.objectId === pageObjectId)!;
+      slide.pageElements = [...(slide.pageElements ?? []), { ...textBox(objectId), size, transform }];
+    }
+    if (request.deleteText) write(request.deleteText, "");
+    if (request.insertText) write(request.insertText, request.insertText.text);
+    if (request.updatePageProperties) {
+      const { objectId, pageProperties } = request.updatePageProperties;
+      const slide = slides.find((candidate) => candidate.objectId === objectId)!;
+      slide.pageProperties = { ...slide.pageProperties, ...pageProperties };
+    }
+    if (request.deleteObject) {
+      const { objectId } = request.deleteObject;
+      const slide = slides.findIndex((candidate) => candidate.objectId === objectId);
+      if (slide !== -1) slides.splice(slide, 1);
+      else slides.forEach((each) => (each.pageElements = each.pageElements?.filter((element) => element.objectId !== objectId)));
+    }
+  }
+}
+
 export interface FakeSlides {
   url: string;
   batches: Array<{ requests: unknown[]; writeControl?: { requiredRevisionId?: string } }>;
@@ -251,7 +324,18 @@ export interface FakeSlides {
   /** How many picture requests get Google's 429 before they succeed. */
   rateLimitedThumbnails: number;
   failThumbnails: boolean;
+  /** Whether reading the presentation fails with Google's 500 from the first batch on. */
+  failReads: "after a send" | false;
   stop(): void;
+}
+
+let reads = 0;
+
+/** Google gives each page the presentation's revision, which any edit anywhere changes. */
+function asRead(presentation: GooglePresentationResponse) {
+  const revisionId = `page-rev-${++reads}`;
+  const inRevision = (pages: GooglePage[] = []) => pages.map((page) => ({ ...page, revisionId }));
+  return { ...presentation, slides: inRevision(presentation.slides), layouts: inRevision(presentation.layouts), masters: inRevision(presentation.masters) };
 }
 
 export function fakeSlides(
@@ -274,6 +358,7 @@ export function fakeSlides(
     thumbnailsAsked: [],
     rateLimitedThumbnails: 0,
     failThumbnails: false,
+    failReads: false,
     stop: () => server.stop(true),
   };
 
@@ -322,34 +407,14 @@ export function fakeSlides(
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/v1/presentations/")) {
-        return Response.json(fake.presentation);
+        if (fake.failReads && fake.batches.length > 0) return Response.json({ error: { code: 500, message: "Internal error" } }, { status: 500 });
+        return Response.json(asRead(fake.presentation));
       }
 
       if (request.method === "POST" && url.pathname.endsWith(":batchUpdate")) {
         const body = (await request.json()) as { requests: unknown[]; writeControl?: { requiredRevisionId?: string } };
         fake.batches.push(body);
-        // Simulate new slide creation getting a speakerNotesObjectId so post-create notes can run in tests.
-        for (const req of body.requests as Array<Record<string, unknown>>) {
-          if (req.createSlide) {
-            const cs = req.createSlide as { objectId?: string };
-            if (cs.objectId && !(fake.presentation.slides ?? []).some((s) => s.objectId === cs.objectId)) {
-              fake.presentation.slides = [
-                ...(fake.presentation.slides ?? []),
-                {
-                  objectId: cs.objectId,
-                  slideProperties: {
-                    notesPage: {
-                      objectId: `notes_page_${cs.objectId}`,
-                      notesProperties: { speakerNotesObjectId: `notes_shape_${cs.objectId}` },
-                      pageElements: [],
-                    },
-                  },
-                  pageElements: [],
-                },
-              ];
-            }
-          }
-        }
+        applyBatch(fake.presentation, body.requests);
         return Response.json({
           presentationId: fake.presentation.presentationId,
           replies: [],

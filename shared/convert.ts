@@ -7,6 +7,7 @@ import {
   type LayoutPlaceholderMeta,
   type PageSize,
   type ParagraphAlign,
+  type ShapeElement,
   type SlideElement,
   type SlideSnapshot,
   type Snapshot,
@@ -452,7 +453,18 @@ interface ConvertContext {
   templates: Map<string, PlaceholderTemplate>;
 }
 
-function shapeOf(el: GooglePageElement, shape: GoogleShape, bounds: Bounds, context: ConvertContext): SlideElement {
+const withoutRepeats = <T>(values: T[]) => values.filter((value, index) => index === 0 || JSON.stringify(value) !== JSON.stringify(values[index - 1]));
+
+/** Every look the text takes, for a shape whose text takes more than one. */
+function looksOf(text: GoogleTextContent | undefined, inherited: PlaceholderLook, scheme: Record<string, string>): Pick<ShapeElement, "textStyles" | "aligns"> {
+  const shownRuns = (text?.textElements ?? []).flatMap(({ textRun }) => (textRun && hasVisibleText(textRun.content) ? [textRun] : []));
+  const paragraphs = (text?.textElements ?? []).flatMap(({ paragraphMarker }) => (paragraphMarker ? [paragraphMarker] : []));
+  const textStyles = withoutRepeats(shownRuns.map(({ style }) => textStyleOf({ ...inherited.style, ...style }, scheme) ?? {}));
+  const aligns = withoutRepeats(paragraphs.map(({ style }) => paragraphAlignOf(style?.alignment) ?? inherited.align ?? "START"));
+  return { ...(textStyles.length > 1 ? { textStyles } : {}), ...(aligns.length > 1 ? { aligns } : {}) };
+}
+
+function shapeOf(el: GooglePageElement, shape: GoogleShape, bounds: Bounds, context: ConvertContext): ShapeElement {
   const inherited = inheritedLook(context.templates, shape.placeholder?.parentObjectId);
   const style = textStyleOf({ ...inherited.style, ...firstRunStyle(shape.text, false) }, context.scheme);
   const align = firstParagraphAlign(shape.text) ?? inherited.align;
@@ -473,6 +485,7 @@ function shapeOf(el: GooglePageElement, shape: GoogleShape, bounds: Bounds, cont
     text: extractPlainText(shape.text),
     ...(style ? { textStyle: style } : {}),
     ...(align ? { align } : {}),
+    ...looksOf(shape.text, inherited, context.scheme),
     ...(verticalAlign ? { verticalAlign } : {}),
     ...(fontScale !== undefined && fontScale < 1 ? { fontScale } : {}),
     ...(hasBulletsIn(shape.text) ? { hasBullets: true } : {}),
@@ -544,14 +557,16 @@ function convertElements(
       continue;
     }
     const bounds = computeBounds(el.size, matrix);
+    const contentHash = hashOf(drawnJson(el));
     if (el.shape) {
-      out.push(shapeOf(el, el.shape, bounds, context));
+      out.push({ ...shapeOf(el, el.shape, bounds, context), contentHash });
     } else if (el.table) {
-      out.push(tableOf(el, el.table, matrix, scheme));
+      out.push({ ...tableOf(el, el.table, matrix, scheme), contentHash });
     } else if (el.image) {
       out.push({
         kind: "image",
         objectId: el.objectId,
+        contentHash,
         bounds,
         ...(el.title ? { title: el.title } : {}),
         ...(el.description ? { description: el.description } : {}),
@@ -562,6 +577,7 @@ function convertElements(
       out.push({
         kind: "line",
         objectId: el.objectId,
+        contentHash,
         bounds,
         ...(stroke ? { stroke } : {}),
       });
@@ -594,10 +610,10 @@ export function commentsOf(response?: GoogleDriveCommentsResponse | null): Comme
   return out;
 }
 
-/** Image addresses Google signs anew on every read, so they would make every read look like a change. */
-const withoutSignedUrls = (key: string, value: unknown) => (key === "contentUrl" ? undefined : value);
+/** Google signs image addresses anew on every read, and gives each page the presentation's revision, so either would make every slide look changed. */
+export const withoutPassingFields = (key: string, value: unknown) => (key === "contentUrl" || key === "revisionId" ? undefined : value);
 
-const drawnJson = (page: GooglePage) => JSON.stringify(page, withoutSignedUrls);
+const drawnJson = (drawn: GooglePage | GooglePageElement | GooglePageProperties["pageBackgroundFill"] | null) => JSON.stringify(drawn, withoutPassingFields);
 
 const slideWithoutNotes = (slide: GooglePage): GooglePage =>
   slide.slideProperties ? { ...slide, slideProperties: { ...slide.slideProperties, notesPage: undefined } } : slide;
@@ -703,6 +719,7 @@ export function snapshotOf(
       ...(layoutId && layoutById.get(layoutId) ? { layoutName: layoutById.get(layoutId)!.displayName } : {}),
       ...(slide.slideProperties?.isSkipped ? { skipped: true } : {}),
       ...(background ? { background } : {}),
+      backgroundHash: hashOf(drawnJson(slide.pageProperties?.pageBackgroundFill ?? null)),
       elements,
       ...(speakerNotesObjectId ? { speakerNotesObjectId } : {}),
       speakerNotes,

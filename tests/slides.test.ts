@@ -93,6 +93,78 @@ describe("operations & projection", () => {
     expect(userEdit.changes[1]!.author).toBe("you");
   });
 
+  test("the agent can't take the user's own edits away, nor bring an approval in with an earlier state", () => {
+    let doc = loadedDoc();
+    doc = applyOperation(doc, { op: "setText", slide: 1, element: "title", text: "My title" }, YOU).document;
+    doc = applyOperation(doc, { op: "addTextBox", slide: 1, text: "My footnote" }, YOU).document;
+    doc = applyOperation(doc, { op: "addSlide", at: 3, layout: "TITLE_AND_BODY", title: "My slide" }, YOU).document;
+    doc = applyOperation(doc, { op: "addSlide", at: 4, layout: "TITLE_AND_BODY", title: "The agent's slide" }, AGENT).document;
+    doc = applyOperation(doc, { op: "setBackground", slide: 4, color: "#ffeecc" }, YOU).document;
+    const footnote = projectDeck(doc.snapshot!, doc.changes).activeSlides[0]!.elements.at(-1)!.objectId;
+
+    const takingAway = [
+      { op: "drop", id: "c1" },
+      { op: "drop", id: "c4" },
+      { op: "deleteElement", slide: 1, element: footnote },
+      { op: "deleteSlide", slide: 3 },
+      { op: "deleteSlide", slide: 4 },
+      { op: "link", url: "https://docs.google.com/presentation/d/1anotherPresentationIdForMiradorSlides/edit" },
+    ];
+    for (const op of takingAway) {
+      expect(() => applyOperation(doc, op, AGENT)).toThrow("is the user's own edit; the agent cannot drop it.");
+      expect(() => applyOperation(doc, op, YOU)).not.toThrow();
+    }
+
+    expect(() => applyOperation(doc, { op: "pushed", sent: ["c1"] }, AGENT)).toThrow("Only the user's Send tells what was sent.");
+    expect(() => applyOperation(doc, { op: "undoneSend" }, AGENT)).toThrow("Only the user can undo the last send.");
+
+    const own = applyOperation(doc, { op: "setNotes", slide: 1, notes: "The agent's note" }, AGENT).document;
+    expect(applyOperation(own, { op: "drop", id: "c6" }, AGENT).document.changes).toHaveLength(5);
+
+    const forged = { ...own, changes: own.changes.map((change) => ({ ...change, approved: true })) };
+    expect(() => applyOperation(own, { op: "restore", document: forged }, AGENT)).toThrow("Only the user");
+  });
+
+  test("the agent fills in what the user left empty in a slide or text box they add, and replaces nothing they wrote there", () => {
+    let doc = loadedDoc();
+    doc = applyOperation(doc, { op: "addSlide", at: 3, layout: "TITLE_AND_BODY", title: "My slide", body: "" }, YOU).document;
+    doc = applyOperation(doc, { op: "addTextBox", slide: 1, text: "My footnote", bold: true }, YOU).document;
+    const footnote = projectDeck(doc.snapshot!, doc.changes).activeSlides[0]!.elements.at(-1)!.objectId;
+
+    const replacing = [
+      { op: "setText", slide: 3, element: "title", text: "The agent's title" },
+      { op: "setText", slide: 1, element: footnote, text: "" },
+      { op: "formatText", slide: 1, element: footnote, bold: false },
+    ];
+    for (const op of replacing) {
+      expect(() => applyOperation(doc, op, AGENT)).toThrow("The user wrote this in change");
+      expect(applyOperation(doc, op, YOU).document.changes.every(({ approved }) => approved)).toBe(true);
+    }
+
+    const fillingIn = [
+      { op: "setText", slide: 3, element: "body", text: "The agent's plan" },
+      { op: "setNotes", slide: 3, notes: "The agent's notes" },
+      { op: "formatText", slide: 1, element: footnote, fontSize: 9 },
+    ];
+    const filledIn = fillingIn.reduce((each, op) => applyOperation(each, op, AGENT).document, doc);
+    expect(filledIn.changes).toMatchObject([
+      { title: "My slide", body: "The agent's plan", notes: "The agent's notes", approved: false },
+      { text: "My footnote", format: { bold: true, fontSize: 9 }, approved: false },
+    ]);
+  });
+
+  test("what the user wrote in a slide the agent adds is theirs, and the agent goes on with the rest", () => {
+    let doc = loadedDoc();
+    doc = applyOperation(doc, { op: "addSlide", at: 3, layout: "TITLE_AND_BODY", title: "The agent's title", body: "The agent's plan" }, AGENT).document;
+    expect(applyOperation(doc, { op: "drop", id: "c1" }, AGENT).document.changes).toEqual([]);
+    doc = applyOperation(doc, { op: "setText", slide: 3, element: "title", text: "My title" }, YOU).document;
+
+    expect(() => applyOperation(doc, { op: "drop", id: "c1" }, AGENT)).toThrow("is the user's own edit; the agent cannot drop it.");
+    expect(() => applyOperation(doc, { op: "setText", slide: 3, element: "title", text: "The agent's title" }, AGENT)).toThrow("The user wrote this in change c1");
+    const shortened = applyOperation(doc, { op: "setText", slide: 3, element: "body", text: "Shorter" }, AGENT).document;
+    expect(shortened.changes).toMatchObject([{ author: "agent", title: "My title", body: "Shorter", approved: false }]);
+  });
+
   test("deleteSlide refuses deleting the only remaining slide, and parseDocument round-trips JSON", () => {
     let doc = loadedDoc();
     doc = applyOperation(doc, { op: "deleteSlide", slide: 2 }, YOU).document;

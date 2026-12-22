@@ -25,6 +25,51 @@ import {
   type Snapshot,
   type TextFormatPatch,
 } from "./document.ts";
+import { targetPrint } from "./seen.ts";
+
+/** Stamps each newly approved change with what the user saw there, and takes the stamp off one no longer approved. */
+function withWhatTheUserSaw(doc: GoogleSlides): GoogleSlides {
+  const { snapshot } = doc;
+  if (!snapshot) return doc;
+  return { ...doc, changes: doc.changes.map((change) => ({ ...change, seen: change.approved ? (change.seen ?? targetPrint(change, snapshot)) : undefined })) };
+}
+
+const userWroteIn = (change: Change) => change.author === "you" || Boolean(change.writtenByUser?.length);
+
+/** The changes without the ones `goes` picks, where the agent can't take along what the user wrote. */
+function changesWithout(doc: GoogleSlides, author: AppAuthor, goes: (change: Change) => boolean): Change[] {
+  const theUsers = doc.changes.find((change) => userWroteIn(change) && goes(change));
+  if (theUsers && author.kind !== "you") throw new Error(`Change ${theUsers.id} is the user's own edit; the agent cannot drop it.`);
+  return doc.changes.filter((change) => !goes(change));
+}
+
+/** Whether an edit leaves what the user filled in as it is. */
+const keeps = (filledIn: unknown, edited: unknown): boolean =>
+  filledIn === undefined ||
+  filledIn === "" ||
+  filledIn === edited ||
+  (typeof filledIn === "object" && filledIn !== null && Object.entries(filledIn).every(([field, value]) => keeps(value, (edited as Record<string, unknown> | undefined)?.[field])));
+
+/**
+ * A slide or text box still to be added takes an edit itself, so it goes in one step. The agent may fill in what the user
+ * left empty and go on with what it wrote itself, and replaces nothing the user wrote.
+ */
+function withEditedAddition(doc: GoogleSlides, author: AppAuthor, id: string, edit: { title?: string; body?: string; notes?: string; text?: string; format?: TextFormatPatch }): Change[] {
+  const addition = doc.changes.find((change) => change.id === id)!;
+  const fields = Object.keys(edit);
+  const writtenByUser = addition.writtenByUser ?? [];
+  if (author.kind !== "you") {
+    const usersFields = fields.filter((field) => addition.author === "you" || writtenByUser.includes(field));
+    const usersWords = Object.fromEntries(usersFields.map((field) => [field, (addition as unknown as Record<string, unknown>)[field]]));
+    if (!keeps(usersWords, edit)) throw new Error(`The user wrote this in change ${id}, so the agent cannot replace it. Ask them to change it or to send it first.`);
+  }
+  const edited = {
+    ...addition,
+    ...edit,
+    ...(author.kind === "you" ? { writtenByUser: [...new Set([...writtenByUser, ...fields])] } : { approved: false }),
+  } as Change;
+  return doc.changes.map((change) => (change === addition ? edited : change));
+}
 
 export function parseDocument(text: string): GoogleSlides {
   if (!text.trim()) return newDocument();
@@ -176,7 +221,7 @@ export function applyOperation(
   const restoreInverse = { op: "restore", document: prevDoc };
 
   const commit = (next: GoogleSlides, summary: string, touched?: string[]) => ({
-    document: next,
+    document: withWhatTheUserSaw(next),
     inverse: restoreInverse,
     summary,
     ...(touched ? { touched } : {}),
@@ -185,6 +230,7 @@ export function applyOperation(
   switch (op.op) {
     case "restore": {
       const target = op.document as GoogleSlides | undefined;
+      if (author.kind !== "you") throw new Error("Only the user can bring back an earlier state.");
       if (!target || typeof target !== "object") throw new Error("restore requires a document.");
       return commit(target, "Restored previous presentation state");
     }
@@ -203,7 +249,7 @@ export function applyOperation(
         url: op.url.trim(),
         presentationId: id,
         snapshot: same ? doc.snapshot : null,
-        changes: same ? doc.changes : [],
+        changes: same ? doc.changes : changesWithout(doc, author, () => true),
         lastSend: same ? doc.lastSend : null,
         marks: same ? doc.marks : [],
       };
@@ -236,21 +282,13 @@ export function applyOperation(
       // Editing a placeholder on a pending addSlide updates that addSlide directly so it pushes cleanly in one step.
       if (slide.addedBy && (shape.objectId === `${slide.objectId}_title` || shape.objectId === `${slide.objectId}_body`)) {
         const field = shape.objectId.endsWith("_title") ? "title" : "body";
-        const changes = doc.changes.map((c) =>
-          c.id === slide.addedBy!.id && c.kind === "addSlide"
-            ? { ...c, [field]: op.text as string, approved: author.kind === "you" ? c.approved : false }
-            : c,
-        );
+        const changes = withEditedAddition(doc, author, slide.addedBy.id, { [field]: op.text });
         return commit({ ...doc, changes }, `Updated ${field} of pending Slide ${slide.slideNumber}`, [slide.objectId]);
       }
 
       // Editing a pending addTextBox updates its text directly.
       if (shape.addedBy) {
-        const changes = doc.changes.map((c) =>
-          c.id === shape.addedBy!.id && c.kind === "addTextBox"
-            ? { ...c, text: op.text as string, approved: author.kind === "you" ? c.approved : false }
-            : c,
-        );
+        const changes = withEditedAddition(doc, author, shape.addedBy.id, { text: op.text });
         return commit({ ...doc, changes }, `Updated text of new text box on Slide ${slide.slideNumber}`, [slide.objectId, shape.objectId]);
       }
 
@@ -330,11 +368,7 @@ export function applyOperation(
       if (typeof op.notes !== "string") throw new Error('setNotes requires "notes" as a string.');
 
       if (slide.addedBy) {
-        const changes = doc.changes.map((c) =>
-          c.id === slide.addedBy!.id && c.kind === "addSlide"
-            ? { ...c, notes: op.notes as string, approved: author.kind === "you" ? c.approved : false }
-            : c,
-        );
+        const changes = withEditedAddition(doc, author, slide.addedBy.id, { notes: op.notes });
         return commit({ ...doc, changes }, `Updated speaker notes of pending Slide ${slide.slideNumber}`, [slide.objectId]);
       }
 
@@ -370,11 +404,9 @@ export function applyOperation(
       }
 
       if (shape.addedBy) {
-        const changes = doc.changes.map((c) =>
-          c.id === shape.addedBy!.id && c.kind === "addTextBox"
-            ? { ...c, format: { ...(c.format ?? {}), ...patch }, approved: author.kind === "you" ? c.approved : false }
-            : c,
-        );
+        const box = doc.changes.find(({ id }) => id === shape.addedBy!.id);
+        const formatSoFar = box?.kind === "addTextBox" ? box.format : undefined;
+        const changes = withEditedAddition(doc, author, shape.addedBy.id, { format: { ...formatSoFar, ...patch } });
         return commit({ ...doc, changes }, `Formatted new text box on Slide ${slide.slideNumber}`, [slide.objectId, shape.objectId]);
       }
 
@@ -473,11 +505,7 @@ export function applyOperation(
       // Deleting a pending newly-added/duplicated slide just drops it and any pending changes on it.
       if (slide.addedBy || slide.duplicatedBy) {
         const dropId = slide.addedBy?.id ?? slide.duplicatedBy!.id;
-        const changes = doc.changes.filter((c) => {
-          if (c.id === dropId) return false;
-          if ("slideId" in c && c.slideId === slide.objectId) return false;
-          return true;
-        });
+        const changes = changesWithout(doc, author, (c) => c.id === dropId || ("slideId" in c && c.slideId === slide.objectId));
         return commit({ ...doc, changes }, `Dropped pending slide ${slide.slideNumber}`);
       }
 
@@ -567,7 +595,7 @@ export function applyOperation(
       const target = direct ?? resolveShapeElement(slide, elementRef);
 
       if (target.kind === "shape" && target.addedBy) {
-        const changes = doc.changes.filter((c) => c.id !== target.addedBy!.id);
+        const changes = changesWithout(doc, author, (c) => c.id === target.addedBy!.id);
         return commit({ ...doc, changes }, `Dropped new text box on Slide ${slide.slideNumber}`);
       }
 
@@ -684,7 +712,7 @@ export function applyOperation(
       const idx = doc.changes.findIndex((c) => c.id === op.id);
       if (idx === -1) throw new Error(`No pending change with ID "${op.id}".`);
       const approved = op.approved === undefined ? true : Boolean(op.approved);
-      const changes = doc.changes.map((c) => (c.id === op.id ? { ...c, approved, problem: undefined } : c));
+      const changes = doc.changes.map((c) => (c.id === op.id ? { ...c, approved, problem: undefined, seen: undefined } : c));
       return commit({ ...doc, changes }, `${approved ? "Approved" : "Unapproved"} ${op.id}`);
     }
 
@@ -693,7 +721,7 @@ export function applyOperation(
         throw new Error("Only the user can approve changes in the view.");
       }
       const approved = op.approved === undefined ? true : Boolean(op.approved);
-      const changes = doc.changes.map((c) => ({ ...c, approved, problem: undefined }));
+      const changes = doc.changes.map((c) => (approved && c.approved ? c : { ...c, approved, problem: undefined, seen: undefined }));
       return commit({ ...doc, changes }, `${approved ? "Approved" : "Unapproved"} all ${changes.length} changes`);
     }
 
@@ -701,14 +729,8 @@ export function applyOperation(
       if (typeof op.id !== "string") throw new Error('drop requires "id".');
       const target = doc.changes.find((c) => c.id === op.id);
       if (!target) throw new Error(`No pending change with ID "${op.id}".`);
-      const changes = doc.changes.filter((c) => {
-        if (c.id === op.id) return false;
-        // If dropping an addSlide or duplicateSlide, also drop edits targeting that pending slide.
-        if ((target.kind === "addSlide" || target.kind === "duplicateSlide") && "slideId" in c && c.slideId === target.newSlideId) {
-          return false;
-        }
-        return true;
-      });
+      const isOnTheSlideItAdds = (c: Change) => (target.kind === "addSlide" || target.kind === "duplicateSlide") && "slideId" in c && c.slideId === target.newSlideId;
+      const changes = changesWithout(doc, author, (c) => c.id === op.id || isOnTheSlideItAdds(c));
       return commit({ ...doc, changes }, `Dropped ${op.id}`);
     }
 
@@ -767,6 +789,7 @@ export function applyOperation(
     }
 
     case "pushed": {
+      if (author.kind !== "you") throw new Error("Only the user's Send tells what was sent.");
       const snapshot = op.snapshot as Snapshot | undefined;
       const sent = Array.isArray(op.sent) ? (op.sent as string[]) : [];
       const problems = (op.problems ?? {}) as Record<string, string>;
@@ -785,6 +808,7 @@ export function applyOperation(
     }
 
     case "undoneSend": {
+      if (author.kind !== "you") throw new Error("Only the user can undo the last send.");
       const snapshot = op.snapshot as Snapshot | undefined;
       return commit({ ...doc, ...(snapshot ? { snapshot } : {}), lastSend: null }, "Undid last send");
     }

@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { expect, test, type FrameLocator, type Page } from "@playwright/test";
 import type { GoogleDriveComment, GooglePresentationResponse } from "../shared/convert.ts";
-import { fakeGcloud, makePresentationFixture, picturePathPattern, SLIDE_PICTURE, thumbnailPathPattern } from "../tests/fake-slides.ts";
+import { applyBatch, fakeGcloud, makePresentationFixture, picturePathPattern, SLIDE_PICTURE, thumbnailPathPattern } from "../tests/fake-slides.ts";
 
 const miradorDir = process.env.MIRADOR_DIR ?? join(import.meta.dirname, "..", "..", "visualized-claude-sessions");
 const pluginDir = process.env.GOOGLE_SLIDES_PLUGIN_DIR ?? join(import.meta.dirname, "..");
@@ -51,27 +51,7 @@ function startGoogle(): Promise<string> {
       } else if (request.method === "POST" && reqUrl.includes(":batchUpdate")) {
         const parsed = JSON.parse(body) as { requests: unknown[]; writeControl?: { requiredRevisionId?: string } };
         google.batches.push(parsed);
-        for (const req of parsed.requests as Array<Record<string, unknown>>) {
-          if (req.createSlide) {
-            const cs = req.createSlide as { objectId?: string };
-            if (cs.objectId && !(google.presentation.slides ?? []).some((s) => s.objectId === cs.objectId)) {
-              google.presentation.slides = [
-                ...(google.presentation.slides ?? []),
-                {
-                  objectId: cs.objectId,
-                  slideProperties: {
-                    notesPage: {
-                      objectId: `notes_page_${cs.objectId}`,
-                      notesProperties: { speakerNotesObjectId: `notes_shape_${cs.objectId}` },
-                      pageElements: [],
-                    },
-                  },
-                  pageElements: [],
-                },
-              ];
-            }
-          }
-        }
+        applyBatch(google.presentation, parsed.requests);
         response.end(
           JSON.stringify({
             presentationId: google.presentation.presentationId,
@@ -267,6 +247,43 @@ test("conflicting slide edit stays pending while non-conflicting change sends", 
   expect(google.batches).toHaveLength(1);
 });
 
+test("a slide a colleague works on since its deletion was approved is kept, and so is a sent slide they wrote on when the send is undone", async ({ page }) => {
+  const conv = await startWithTheAgent(page);
+  await tool(conv, "app_open", { app: "google-slides", file: "colleague.gslides" });
+  await tool(conv, "apply", { op: { op: "link", url: URL } });
+  await tool(conv, "app_run", { task: "pull" });
+  await tool(conv, "apply", { op: { op: "deleteSlide", slide: 2 } });
+  await tool(conv, "apply", { op: { op: "addSlide", at: 2, layout: "TITLE_AND_BODY", title: "Roadmap", body: "Ship v2" } });
+  await tool(conv, "apply", { op: { op: "setText", slide: 1, element: "title", text: "Q4 Launch" } });
+
+  const writtenByAColleague = (slideId: string, element: number, text: string) => {
+    const slide = google.presentation.slides!.find(({ objectId }) => objectId === slideId)!;
+    slide.pageElements![element]!.shape!.text = { textElements: [{ textRun: { content: `${text}\n` } }] };
+  };
+  const slideIds = () => google.presentation.slides!.map(({ objectId }) => objectId);
+  const frame = view(page);
+  await frame.getByRole("button", { name: "Approve all" }).click();
+  await expect(frame.getByRole("button", { name: /Send to Google Slides \(3\)/ })).toBeEnabled();
+  writtenByAColleague("slide_2", 1, "Activation up 31%");
+  await frame.getByRole("button", { name: /Send to Google Slides \(3\)/ }).click();
+
+  await expect(frame.locator(".task.done")).toContainText("Sent 2 changes; 1 conflicted");
+  await expect(frame.locator(".change-card .card-problem")).toContainText("changed in Google Slides since you approved deleting it");
+  expect(slideIds()).toContain("slide_2");
+
+  const added = slideIds().find((id) => id.startsWith("mirador_slide"))!;
+  writtenByAColleague(added, 1, "Ship v2 in March");
+  await frame.getByRole("button", { name: "Undo last send" }).click();
+  await expect(frame.locator(".task.done")).toContainText("Skipped: slide “Roadmap” changed since the send");
+  expect(slideIds()).toContain(added);
+  await expect(frame.locator('[data-element-id="s1_title"]')).toContainText("Q4 Product Launch");
+
+  await frame.locator(".change-card").getByRole("button", { name: "Approve" }).click();
+  await frame.getByRole("button", { name: /Send to Google Slides \(1\)/ }).click();
+  await expect(frame.locator(".task.done")).toContainText("Sent 1 change to Google Slides");
+  expect(slideIds()).not.toContain("slide_2");
+});
+
 test("expired sign-in shows Sign in button, and deleteSlide + drop restores slide", async ({ page }) => {
   const conv = await startWithTheAgent(page);
   writeFileSync(join(gcloud.folder, "expired"), "ana@example.com\n");
@@ -320,10 +337,6 @@ test("user can undo last send, manage comments, and ask agent about a slide", as
   await expect(frame.locator(".task.done")).toContainText("Sent 3 changes");
   expect(google.drivePosts).toHaveLength(2);
 
-  // Reflect sent title on fake server before Undo last send.
-  google.presentation.slides![0]!.pageElements![0]!.shape!.text = {
-    textElements: [{ textRun: { content: "Updated Title\n" } }],
-  };
   await frame.getByRole("button", { name: "Undo last send" }).click();
   await expect(frame.locator(".task.done")).toContainText("Undid the last send");
   expect(JSON.stringify(google.batches[1]!.requests)).toContain("Q4 Product Launch");
