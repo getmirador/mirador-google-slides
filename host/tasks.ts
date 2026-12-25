@@ -112,6 +112,11 @@ async function read(
         invalidateToken(account);
         try {
           token = await tokenFor(account, true);
+        } catch (refreshError) {
+          refusals.push((refreshError as Error).message);
+          continue;
+        }
+        try {
           const { snapshot, quotaProject } = await fetchPresentationForAccount(
             token,
             account,

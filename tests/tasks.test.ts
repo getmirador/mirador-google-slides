@@ -81,6 +81,20 @@ describe("Google Slides tasks", () => {
     expect(state.doc.snapshot?.comments).toHaveLength(1);
   });
 
+  test("push goes on to the next account when an expired token can't be renewed", async () => {
+    const { server, gcloud } = setup(["ben@example.com", "ana@example.com"]);
+    const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
+    await pull.run(makeCtx(state, AGENT));
+    expect(state.doc.snapshot?.account).toBe("ben@example.com");
+    state.doc = applyOperation(state.doc, { op: "setText", slide: 1, element: "title", text: "Q4 Launch v2" }, YOU).document;
+    state.doc = applyOperation(state.doc, { op: "approveAll" }, YOU).document;
+
+    writeFileSync(join(gcloud.folder, "expired"), "ben@example.com\n");
+    server.expireNextToken = "token-for-ben@example.com";
+    expect(await push.run(makeCtx(state, YOU))).toContain("Sent 1 change");
+    expect(state.doc.snapshot?.account).toBe("ana@example.com");
+  });
+
   test("push sends atomic batchUpdate with writeControl, skips deleteText on empty notes, populates new slide notes, and sends Drive comments", async () => {
     const { server } = setup(["ana@example.com"]);
     const state = { doc: applyOperation(newDocument(), { op: "link", url: URL }, AGENT).document };
