@@ -81,7 +81,16 @@ function startGoogle(): Promise<string> {
   );
 }
 
-const view = (page: Page): FrameLocator => page.frameLocator(".canvas-panel:visible .canvas-frame.app iframe");
+const APP_FRAME = ".canvas-panel:visible .canvas-frame.app iframe";
+
+/** The presentation's view, once it has painted: a click before that can get lost. */
+async function paintedView(page: Page): Promise<FrameLocator> {
+  const frame = page.frameLocator(APP_FRAME);
+  await expect(frame.locator(".app")).toBeVisible();
+  await mirador.untilFramePainted(page, page.locator(APP_FRAME));
+  return frame;
+}
+
 const pictureLoaded = (picture: HTMLImageElement) => picture.complete && picture.naturalWidth > 0;
 const tool = (conversation: string, name: string, args: Record<string, unknown>) => mirador.callCanvasTool(host, conversation, name, args);
 
@@ -153,7 +162,7 @@ test("agent pulls deck, proposes edits/table/notes/new slide, user edits inline,
   expect(stateText).toContain("Activation up 24%");
   expect(stateText).toContain("Welcome everyone to Q4 launch.");
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator("h2")).toHaveText("Q4 Product Launch");
   await expect(frame.locator(".thumb-item")).toHaveCount(2);
   await expect(frame.locator('[data-element-id="s1_title"]')).toContainText("Q4 Product Launch");
@@ -237,7 +246,7 @@ test("conflicting slide edit stays pending while non-conflicting change sends", 
     textElements: [{ textRun: { content: "Collaborator Title\n" } }],
   };
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await frame.getByRole("button", { name: "Approve all" }).click();
   await frame.getByRole("button", { name: /Send to Google Slides \(2\)/ }).click();
 
@@ -261,7 +270,7 @@ test("a slide a colleague works on since its deletion was approved is kept, and 
     slide.pageElements![element]!.shape!.text = { textElements: [{ textRun: { content: `${text}\n` } }] };
   };
   const slideIds = () => google.presentation.slides!.map(({ objectId }) => objectId);
-  const frame = view(page);
+  const frame = await paintedView(page);
   await frame.getByRole("button", { name: "Approve all" }).click();
   await expect(frame.getByRole("button", { name: /Send to Google Slides \(3\)/ })).toBeEnabled();
   writtenByAColleague("slide_2", 1, "Activation up 31%");
@@ -294,9 +303,8 @@ test("expired sign-in shows Sign in button, and deleteSlide + drop restores slid
   const pullFailed = await tool(conv, "app_run", { task: "pull" });
   expect(pullFailed).toContain("Sign in a Google account");
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect(frame.locator(".problem")).toContainText("Sign in a Google account");
-  await mirador.untilFramePainted(page, page.locator(".canvas-panel:visible .canvas-frame.app iframe"));
   writeFileSync(join(gcloud.folder, "expired"), "");
   await frame.locator(".problem").getByRole("button", { name: "Sign in a Google account" }).click();
   await expect(frame.locator(".task.done")).toContainText("Signed in");
@@ -323,7 +331,7 @@ test("user can undo last send, manage comments, and ask agent about a slide", as
 
   await tool(conv, "apply", { op: { op: "setText", slide: 1, element: "title", text: "Updated Title" } });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   // Open Comments tab, reply and resolve Ben's comment, plus add a new comment.
   await frame.getByRole("tab", { name: /^Comments/ }).click();
   await expect(frame.locator('[data-comment-id="cm_1"]')).toContainText("Can we shorten the subtitle?");
@@ -366,7 +374,7 @@ test("user marks places on two slides and sends them in one message with the sli
   await tool(conv, "apply", { op: { op: "link", url: URL } });
   await tool(conv, "app_run", { task: "pull" });
 
-  const frame = view(page);
+  const frame = await paintedView(page);
   await expect.poll(() => frame.locator(".stage .slide-picture").evaluate(pictureLoaded)).toBe(true);
   const markToggle = frame.getByRole("button", { name: "Mark", exact: true });
   await markToggle.click();
@@ -430,7 +438,7 @@ test.describe("phone / narrow layout", () => {
     await tool(conv, "app_run", { task: "pull" });
     await tool(conv, "apply", { op: { op: "setText", slide: 1, element: "title", text: "Mobile Title" } });
 
-    const frame = view(page);
+    const frame = await paintedView(page);
     await expect(frame.locator("h2")).toHaveText("Q4 Product Launch");
     await expect(frame.locator(".sidebar.narrow.folded .slim-bar")).toBeVisible();
     await expect(frame.locator(".slim-count .count-badge")).toHaveText("1");
